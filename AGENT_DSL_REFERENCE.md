@@ -214,8 +214,27 @@ LongShortPortfolio(
     max_abs_weight_per_name=0.03,          # 3% max single name
     sector_neutral=None,                   # or SectorNeutral(sector_field="sector")
     turnover_limit=None,                   # or TurnoverLimit(window_bars=5, max_fraction=0.3)
+    exposure_signal=None,                  # a signal that sizes the formed book each rebalance (below)
 )
 ```
+
+**Sizing the book by a signal** (`exposure_signal`):
+```python
+# A market-wide series in [0, 1], the same value on every name: here a risk dial from a z-score.
+"dial": RiskMultiplierFromZ(z="vix_z", max_z=2.5, name="dial"),
+...
+LongShortPortfolio(..., target_gross_leverage=1.5, target_net_exposure=0.5,
+                   exposure_signal="dial", exposure_bounds=(0.0, 1.0))
+```
+- Each name's target weight is multiplied by the signal's value on the signal date, after the books
+  are weighted and `max_abs_weight_per_name` is applied. A market-wide series scales the whole book
+  and keeps the ratio of the two sides; a per-name panel sizes names one by one.
+- The value is kept within `exposure_bounds` (default `(0.0, 1.0)`; raise the upper bound to lever up).
+- A name without a value that day, or a day the signal does not have, gets no position.
+- Works with `signal_delay_bars` like every other signal. A data column becomes a signal with `Identity`.
+- `short_exposure_signal` (with `short_exposure_bounds`) reads a signal the same way and multiplies only
+  the names held short, after `exposure_signal`. The long side is left as it is, so the ratio of the two
+  sides follows the signal: with gross 2 and net 0, a value of 0.4 gives long 100% and short 40%.
 
 **Top-N with mask** — preferred over large TopN without mask:
 ```python

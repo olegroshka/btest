@@ -190,9 +190,28 @@ class LongShortPortfolio:
     # a thin cross-section (fewer names than the books could hold) in cash.
     min_names_per_book: Optional[int] = None
 
+    # Sizing of the formed book, rebalance by rebalance: the name of a signal
+    # whose value on the signal date multiplies each name's target weight,
+    # after the books are weighted and the per-name cap is applied. A
+    # market-wide series (the same value across names) scales the whole book
+    # and keeps the ratio of the two sides. The value is kept within
+    # exposure_bounds; a name without a value that day gets no position.
+    exposure_signal: Optional[str] = None
+    exposure_bounds: tuple[float, float] = (0.0, 1.0)
+
+    # Sizing of the short side alone: the same reading of a signal, applied
+    # only to the names held short, after exposure_signal. The long side is
+    # left as it is, so the ratio of the two sides changes with the signal.
+    short_exposure_signal: Optional[str] = None
+    short_exposure_bounds: tuple[float, float] = (0.0, 1.0)
+
     def __post_init__(self) -> None:
         if self.min_names_per_book is not None and int(self.min_names_per_book) < 1:
             raise ValueError("min_names_per_book must be at least 1 when set")
+        for field_name in ("exposure_bounds", "short_exposure_bounds"):
+            low, high = (float(b) for b in getattr(self, field_name))
+            if not 0.0 <= low <= high:
+                raise ValueError(f"{field_name} must be (low, high) with 0 <= low <= high")
 
 
 @dataclass(slots=True, kw_only=True)

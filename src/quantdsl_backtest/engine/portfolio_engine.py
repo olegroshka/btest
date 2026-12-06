@@ -345,6 +345,29 @@ def compute_target_weights_for_date(
     if max_w is not None and max_w > 0:
         target = target.clip(lower=-max_w, upper=max_w)
 
+    # Size the formed book by a signal, if the portfolio names one
+    if getattr(portfolio, "exposure_signal", None) is not None:
+        target = target * _exposure_scale(
+            field="exposure_signal",
+            name=str(portfolio.exposure_signal),
+            bounds=portfolio.exposure_bounds,
+            signals=signals,
+            sig_date=sig_date,
+            instruments=target.index,
+        )
+
+    # Size the short side alone by a signal, if the portfolio names one
+    if getattr(portfolio, "short_exposure_signal", None) is not None:
+        short_scale = _exposure_scale(
+            field="short_exposure_signal",
+            name=str(portfolio.short_exposure_signal),
+            bounds=portfolio.short_exposure_bounds,
+            signals=signals,
+            sig_date=sig_date,
+            instruments=target.index,
+        )
+        target = target.where(target >= 0.0, target * short_scale)
+
     # NOTE: We skip precise sector neutrality for now; that requires sector data.
     if portfolio.sector_neutral is not None:
         log.debug("SectorNeutral requested, but not enforced in this skeleton engine.")
@@ -475,6 +498,39 @@ def _compute_target_weights_generic(
         )
 
     return target
+
+
+def _exposure_scale(
+    field: str,
+    name: str,
+    bounds: tuple[float, float],
+    signals: Dict[str, pd.DataFrame],
+    sig_date: pd.Timestamp,
+    instruments: pd.Index,
+) -> pd.Series:
+    """
+    The multiplier of each name's target weight on ``sig_date``.
+
+    Reads the row of the signal ``name`` at the signal date, keeps it within
+    ``bounds`` and aligns it to ``instruments``. A name without a value, or a
+    date the signal does not have, gives zero: a book is not held at a size
+    nobody set. ``field`` is the portfolio setting that named the signal
+    (``exposure_signal`` or ``short_exposure_signal``), for the error message.
+
+    Raises:
+        KeyError: the named signal is not among the strategy's signals.
+    """
+    panel = signals.get(name)
+    if not isinstance(panel, pd.DataFrame):
+        raise KeyError(f"{field} {name!r} is not among the strategy's signals")
+    if sig_date not in panel.index:
+        return pd.Series(0.0, index=instruments, dtype="float64")
+    row = panel.loc[sig_date]
+    if isinstance(row, pd.DataFrame):
+        row = row.iloc[0]
+    low, high = (float(b) for b in bounds)
+    scale = pd.to_numeric(row, errors="coerce").astype("float64").clip(lower=low, upper=high)
+    return scale.reindex(instruments).fillna(0.0)
 
 
 def _optimized_book_weights(
