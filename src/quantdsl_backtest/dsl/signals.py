@@ -188,6 +188,76 @@ class Greater(SignalNode):
 
 
 # ---------------------------------------------------------------------------
+# Arithmetic
+# ---------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class Add(SignalNode):
+    """left + right, cell by cell; NaN where either side is."""
+
+    left: Expr
+    right: Expr
+    name: Optional[str] = None
+
+    def evaluate(self, engine: Any) -> Any:
+        return engine._eval_add(self)
+
+
+@dataclass(slots=True)
+class Subtract(SignalNode):
+    """left - right, cell by cell; NaN where either side is."""
+
+    left: Expr
+    right: Expr
+    name: Optional[str] = None
+
+    def evaluate(self, engine: Any) -> Any:
+        return engine._eval_subtract(self)
+
+
+@dataclass(slots=True)
+class Multiply(SignalNode):
+    """left * right, cell by cell; NaN where either side is."""
+
+    left: Expr
+    right: Expr
+    name: Optional[str] = None
+
+    def evaluate(self, engine: Any) -> Any:
+        return engine._eval_multiply(self)
+
+
+@dataclass(slots=True)
+class Divide(SignalNode):
+    """
+    left / right, cell by cell; NaN where either side is, and where right is zero.
+
+    Example (a forecast per unit of risk):
+        Divide("forecast", "vol_20d", name="per_risk")
+    """
+
+    left: Expr
+    right: Expr
+    name: Optional[str] = None
+
+    def evaluate(self, engine: Any) -> Any:
+        return engine._eval_divide(self)
+
+
+@dataclass(slots=True)
+class FillNull(SignalNode):
+    """The panel with ``value`` in every cell that has none (a dial that starts at 1.0 before it has a history)."""
+
+    base: Expr
+    value: float = 0.0
+    name: Optional[str] = None
+
+    def evaluate(self, engine: Any) -> Any:
+        return engine._eval_fill_null(self)
+
+
+# ---------------------------------------------------------------------------
 # Cross-sectional operations
 # ---------------------------------------------------------------------------
 
@@ -204,17 +274,42 @@ class CrossSectionAggregate(SignalNode):
       for each date t:
         value(t) = agg(op, source(t, universe) where mask is True and not NaN)
 
+    "std" is the sample standard deviation (n - 1), as RollingStd; NaN with one name.
+
     The engine will broadcast the scalar time series across columns so that
     it can be used in comparisons and boolean masks consistently.
     """
 
     source: str                      # factor or signal name to aggregate
-    op: Literal["mean", "median", "sum", "min", "max"] = "mean"
+    op: Literal["mean", "median", "sum", "min", "max", "std"] = "mean"
     mask_name: Optional[str] = None  # optional mask to restrict universe
     name: Optional[str] = None
 
     def evaluate(self, engine: Any) -> Any:
         return engine._eval_cross_section_aggregate(self)
+
+
+@dataclass(slots=True)
+class CrossSectionDemean(SignalNode):
+    """
+    Each name's value less the mean of the names on the same date, or of its own group on that date.
+
+    ``group`` is a panel of group codes (a data column with a number per sector, read by ``FieldFactor``).
+    With it the values of every group sum to zero, so weights proportional to them hold no net position in
+    any group. A group with one name gives zero. A name without a value or without a group code gives NaN
+    and is left out of the means; ``mask_name`` leaves further names out.
+
+    Example (a score without its sector):
+        CrossSectionDemean("score", group="sector_code", name="within_sector")
+    """
+
+    base: Expr
+    group: Optional[Expr] = None
+    mask_name: Optional[str] = None
+    name: Optional[str] = None
+
+    def evaluate(self, engine: Any) -> Any:
+        return engine._eval_cross_section_demean(self)
 
 
 @dataclass(slots=True)

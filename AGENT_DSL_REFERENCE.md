@@ -17,7 +17,8 @@ from quantdsl_backtest.dsl.factors import (
     ExternalFactor, FieldFactor,                 # NEW: external / auxiliary data
 )
 from quantdsl_backtest.dsl.signals import (
-    CrossSectionRank, CrossSectionAggregate,
+    CrossSectionRank, CrossSectionAggregate, CrossSectionDemean,
+    Add, Subtract, Multiply, Divide, FillNull,
     Quantile, MaskFromBoolean,
     And, Or, Not,
     LessEqual, GreaterEqual, Less, Greater,
@@ -27,8 +28,9 @@ from quantdsl_backtest.dsl.signals import (
     Composite, Identity,
 )
 from quantdsl_backtest.dsl.portfolio import (
-    LongShortPortfolio, Book, TopN, BottomN, MaskSelector, EqualWeight,
-    SectorNeutral, TurnoverLimit,
+    LongShortPortfolio, Book, TopN, BottomN, MaskSelector, EqualWeight, SignalWeight,
+    TurnoverLimit, NotionalLimits,
+    TargetWeights,                                # target weights formed elsewhere, or by a signal
     TimingPortfolio,                              # NEW: single-instrument timing
 )
 from quantdsl_backtest.dsl.execution import (
@@ -86,7 +88,12 @@ All signal nodes accept an optional `name: str`.
 | `CrossSectionRank` | `factor_name, mask_name=None, method="percentile"\|"demeaned"\|"midpoint"\|"zscore", name=None, ascending=True` | Rank per date. `factor_name` may be a factor or a signal |
 | `Composite` | `members: list[Expr], min_count=1, name=None` | Mean of the member panels present in each cell; NaN below `min_count` |
 | `Quantile` | `factor_name, q: float, within_mask=None, name=None` | Scalar threshold at quantile q |
-| `CrossSectionAggregate` | `source, op="mean"\|"median"\|"sum"\|"min"\|"max", mask_name=None, name=None` | Regime indicators |
+| `CrossSectionAggregate` | `source, op="mean"\|"median"\|"sum"\|"min"\|"max"\|"std", mask_name=None, name=None` | One number per date, the same on every name: regime indicators, dispersion (`"std"` divides by n - 1) |
+| `CrossSectionDemean` | `base: Expr, group: Expr=None, mask_name=None, name=None` | Value less the day's mean, or less the mean of the name's group that day |
+
+`CrossSectionDemean(base="score", group="sector_code")` takes the sectors out of a score: every group sums to
+zero, so weights in proportion to it hold no net position in any sector. `group` is a panel of numbers (a data
+column read by `FieldFactor`). A group with one name gives zero; no value or no group code gives NaN.
 
 ### Identity (a factor as a signal)
 ```python
@@ -125,6 +132,21 @@ score  = Composite(members=["r_mom", "r_vol", "r_size"], min_count=2, name="scor
 | `GreaterEqual` | `left >= right` |
 | `Less` | `left < right` |
 | `Greater` | `left > right` |
+
+### Arithmetic (cell by cell)
+| Class | Result |
+|-------|--------|
+| `Add`, `Subtract`, `Multiply` | `left: Expr, right: Expr` → NaN where either side is |
+| `Divide` | `left / right`; NaN where either side is, and where `right` is zero |
+| `FillNull` | `base: Expr, value=0.0` → `value` where there is none |
+
+```python
+per_risk = Divide("forecast", "vol_20d", name="per_risk")
+# How spread out today's forecasts are against the usual day: a dial for the size of the book.
+spread = CrossSectionAggregate(source="forecast", op="std", name="spread")
+usual  = Lag(RollingMean("spread", window=60, min_periods=20), 1, name="usual")
+dial   = FillNull(Divide("spread", "usual"), 1.0, name="dial")          # 1.0 until there is a history
+```
 
 ### Time-series transforms (applied per-instrument)
 | Class | Key Fields |
@@ -212,11 +234,17 @@ LongShortPortfolio(
     target_gross_leverage=2.0,             # 2x gross (1x long + 1x short)
     target_net_exposure=0.0,               # dollar-neutral
     max_abs_weight_per_name=0.03,          # 3% max single name
-    sector_neutral=None,                   # or SectorNeutral(sector_field="sector")
+    sector_neutral=None,                   # not enforced by any engine; see "Neutral to a group" below
     turnover_limit=None,                   # or TurnoverLimit(window_bars=5, max_fraction=0.3)
     exposure_signal=None,                  # a signal that sizes the formed book each rebalance (below)
+    notional_limits=None,                  # the largest and smallest position per name, in money (below)
 )
 ```
+`weighting` is `EqualWeight()`, `SignalWeight("name")` (in proportion to that signal among the selected names,
+which may be another signal than the one they are ranked by) or `OptimizedWeight(...)`.
+
+**Neutral to a group.** `SectorNeutral` is accepted and **does nothing**; a run that asks for it logs a warning.
+Take the group out of the score: `CrossSectionDemean(base="score", group="sector_code")`.
 
 **Sizing the book by a signal** (`exposure_signal`):
 ```python
@@ -236,6 +264,18 @@ LongShortPortfolio(..., target_gross_leverage=1.5, target_net_exposure=0.5,
   the names held short, after `exposure_signal`. The long side is left as it is, so the ratio of the two
   sides follows the signal: with gross 2 and net 0, a value of 0.4 gives long 100% and short 40%.
 
+**Limits per name in money** (`notional_limits`, also on `TargetWeights`):
+```python
+"room": Multiply(0.01, "usual_auction_value"),       # at most 1% of the usual auction, in account currency
+...
+notional_limits=NotionalLimits(max_signal="room", min_notional=2000.0)
+```
+- Applied last, on the account's equity when the target is formed. No position is larger than the signal's
+  value for the name and date, or smaller than `min_notional`; a name without a value gets no position.
+- What is cut goes to the other names of the same side in proportion to their weights, unless all are full;
+  `redistribute=False` leaves it uninvested.
+- Event-driven engine only; the vectorized engine refuses it.
+
 **Top-N with mask** — preferred over large TopN without mask:
 ```python
 # TopN picks from full universe BUT respects mask when fill_from_unmasked=False
@@ -247,6 +287,24 @@ TopN(factor_name="rank", n=50, mask_name="long_candidates", fill_from_unmasked=F
 # Alternative to TopN/BottomN — use when you want all instruments passing a mask
 Book(name="long", selector=MaskSelector(signal_name="entry_signal"), weighting=EqualWeight())
 ```
+
+### TargetWeights (the weights themselves)
+
+```python
+TargetWeights(
+    weights_signal="tilt",                 # a signal whose cells are the weights; or weights=DataFrame
+    signal_delay_bars=0,                   # default 1
+    target_gross_leverage=1.0,             # rescale each row to this gross; None = as it is
+    target_net_exposure=0.0,               # with it: each side is scaled on its own, here to 0.5 and 0.5
+    exposure_signal="dial",                # multiplies the row, as on LongShortPortfolio
+    exposure_bounds=(0.25, 2.0),
+    max_abs_weight_per_name=None,
+    notional_limits=None,
+)
+```
+Any score becomes a long/short book: positive cells are held long and negative ones short, in proportion.
+Without `target_net_exposure` one factor scales the whole row, so its own net position stays.
+The steps are applied in the order above.
 
 ### TimingPortfolio (single-instrument market timing) — NEW
 
@@ -321,6 +379,41 @@ OrderPolicy(
 - With `rebalance_frequency="1w"` the book is bought on the weekly bar and held for one night only.
 - The data must carry an `open` field. Event-driven engine only; the vectorized engine refuses it.
 - Trades carry a `fill_at` column (`"open"` or `"close"`).
+
+**Fills at the open** (`OrderPolicy(fill_on="open")`). `rebalance_at` of the portfolio says whose target is filled:
+| `rebalance_at` | the target formed for bar T is filled at | signals may read |
+|---|---|---|
+| `"market_close"` (default) | the open of T+1 | anything up to the close of T |
+| `"market_open"` | the open of T | only what is known before that open |
+
+With `"market_open"` a signal that reads the open, high, low, close, vwap or volume of the bar itself is refused:
+wrap it in `Lag(periods=1)`. Any other data column is taken as known by then: that is the author's word.
+`VolumeParticipation(max_participation<1)` is refused too, since it counts the volume of the whole bar.
+
+**Day book (buy at the open, sell at the close):**
+```python
+portfolio = TargetWeights(..., rebalance_at="market_open", signal_delay_bars=0)
+OrderPolicy(
+    default_order_type="MKT",
+    fill_on="open",           # required with exit_on="close"
+    exit_on="close",          # "hold" (default) | "next_open" | "close"
+)
+```
+- Each bar: the target is bought at this bar's **open** and all of it is sold at this bar's **close**. Nothing is
+  held overnight. Positions, weights and exposures report what was held after the open.
+- Every position pays two orders a day. `Execution(exit_slippage=...)` prices the second one on its own.
+- A name without an opening print is not bought; one without a closing print is sold at its entry price.
+- The exit is forced, as above: no gate and no volume cap leaves a part of it.
+- The first bar already earns. With `rebalance_frequency="1w"` the book is held on the weekly bar only.
+- Event-driven engine only; the vectorized engine refuses it.
+
+**Slippage from data columns.** The cost of an order often depends on where it goes: an auction, a venue.
+```python
+PowerLawSlippageModel(base_bps=0.0, k=0.0, exponent=0.5,
+                      k_field="impact_open",          # k per instrument and date; `k` where it has none
+                      volume_field="auction_volume")  # in place of the bar's volume, in the units of quantity
+```
+The fields must be in `DataConfig.fields`. They price an order and never size it. Event-driven engine only.
 
 ---
 
@@ -417,13 +510,14 @@ Reporting(
         horizons=[1],
         quantiles=5,
         within_mask="eligible",
-        forward_return="close_to_open",      # "close_to_close" (default) | "close_to_open"
+        forward_return="close_to_open",      # "close_to_close" (default) | "close_to_open" | "open_to_close"
     ),
 )
 ```
 - `"close_to_close"`: `close[t+h] / close[t] - 1`.
 - `"close_to_open"`: `open[t+h] / close[t] - 1`; `h=1` is the night. Use it with `exit_on="next_open"`.
   The attribution page then books each night's result to the bucket the name was bought in.
+- `"open_to_close"`: `close[t+h-1] / open[t] - 1`; `h=1` is the day itself. Use it with `exit_on="close"`.
 
 ---
 

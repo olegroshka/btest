@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, Optional, cast
+from typing import Any, Dict, Optional, cast
 
 import numpy as np
 import pandas as pd
@@ -13,6 +13,7 @@ from ..dsl.portfolio import (
     EqualWeight,
     LongShortPortfolio,
     MaskSelector,
+    NotionalLimits,
     OptimizedWeight,
     SignalWeight,
     TargetWeights,
@@ -35,6 +36,7 @@ def compute_target_weights_for_date(
     signals: Dict[str, pd.DataFrame],
     prev_weights: pd.Series,
     collector: Optional[object] = None,
+    equity: Optional[float] = None,
 ) -> pd.Series:
     """
     Compute target weights on a rebalance date, based on the DSL portfolio spec.
@@ -44,6 +46,9 @@ def compute_target_weights_for_date(
       matching our sample strategy.
 
     - `prev_weights` is a Series indexed by instrument.
+
+    - `equity` is the account's value when the target is formed, in account
+      currency. Needed by a portfolio with `notional_limits` only.
 
     Returns: Series of target weights indexed by instrument.
     """
@@ -56,6 +61,7 @@ def compute_target_weights_for_date(
             portfolio=portfolio,
             signals=signals,
             prev_weights=prev_weights,
+            equity=equity,
         )
 
     # Use delayed signals. Make this generic by resolving factor/mask names
@@ -292,8 +298,7 @@ def compute_target_weights_for_date(
                 target[name] = long_gross * float(w_opt.get(name, 0.0))
         elif isinstance(long_weighting, SignalWeight):
             # Signal-proportional weighting
-            signal_name = long_weighting.signal_name
-            signal_values = long_rank_row.loc[list(long_names)].fillna(0.0)
+            signal_values = _weighting_values(long_weighting, list(long_names), sig_date, signals)
             signal_sum = signal_values.sum()
             if signal_sum > 0:
                 for name in long_names:
@@ -323,8 +328,7 @@ def compute_target_weights_for_date(
                 target[name] = -short_gross * float(w_opt.get(name, 0.0))
         elif isinstance(short_weighting, SignalWeight):
             # Signal-proportional weighting
-            signal_name = short_weighting.signal_name
-            signal_values = short_rank_row.loc[list(short_names)].fillna(0.0)
+            signal_values = _weighting_values(short_weighting, list(short_names), sig_date, signals)
             signal_sum = signal_values.sum()
             if signal_sum > 0:
                 for name in short_names:
@@ -368,9 +372,11 @@ def compute_target_weights_for_date(
         )
         target = target.where(target >= 0.0, target * short_scale)
 
-    # NOTE: We skip precise sector neutrality for now; that requires sector data.
-    if portfolio.sector_neutral is not None:
-        log.debug("SectorNeutral requested, but not enforced in this skeleton engine.")
+    # portfolio.sector_neutral is not enforced: the runners log a warning once per run.
+
+    # The largest and smallest position per name in account currency
+    if getattr(portfolio, "notional_limits", None) is not None:
+        target = _apply_notional_limits(target, cast(NotionalLimits, portfolio.notional_limits), signals, sig_date, equity)
 
     # Turnover limit: scale towards target if necessary
     if portfolio.turnover_limit is not None:
@@ -405,6 +411,7 @@ def _compute_target_weights_generic(
     portfolio: TargetWeights,
     signals: Dict[str, pd.DataFrame],
     prev_weights: pd.Series,
+    equity: Optional[float] = None,
 ) -> pd.Series:
     """
     Resolve target weights for a :class:`TargetWeights` portfolio on ``date``.
@@ -415,7 +422,8 @@ def _compute_target_weights_generic(
 
     The delayed row (``date`` shifted back ``signal_delay_bars`` along the source
     matrix's own index) is read, then optional post-processing is applied:
-    gross-leverage rescale, per-name clip, turnover limit. Everything else
+    gross-leverage rescale (of the row, or of each side), exposure signal,
+    per-name clip, notional limits, turnover limit. Everything else
     (P&L, costs, financing, execution timing) is handled generically by the
     execution engine, exactly as for the other portfolio types.
 
@@ -469,15 +477,39 @@ def _compute_target_weights_generic(
         target = target.reindex(prev_weights.index).fillna(0.0)
 
     # Optional: rescale each row to a fixed gross leverage (abs-sum).
-    if portfolio.target_gross_leverage is not None:
+    if portfolio.target_gross_leverage is not None and portfolio.target_net_exposure is None:
         gross = float(target.abs().sum())
         if gross > 0.0:
             target = target * (portfolio.target_gross_leverage / gross)
+
+    # Optional: with a net exposure too, each side is rescaled on its own.
+    if portfolio.target_gross_leverage is not None and portfolio.target_net_exposure is not None:
+        for sign in (1.0, -1.0):
+            held = target * sign > 0.0
+            side = float(target[held].abs().sum())
+            if side > 0.0:
+                want = (portfolio.target_gross_leverage + sign * portfolio.target_net_exposure) / 2.0
+                target = target.where(~held, target * (want / side))
+
+    # Optional: size the row by a signal.
+    if portfolio.exposure_signal is not None:
+        target = target * _exposure_scale(
+            field="exposure_signal",
+            name=portfolio.exposure_signal,
+            bounds=portfolio.exposure_bounds,
+            signals=signals,
+            sig_date=sig_date,
+            instruments=target.index,
+        )
 
     # Optional: clip any single name's absolute weight.
     max_w = portfolio.max_abs_weight_per_name
     if max_w is not None and max_w > 0:
         target = target.clip(lower=-max_w, upper=max_w)
+
+    # Optional: the largest and smallest position per name in account currency.
+    if portfolio.notional_limits is not None:
+        target = _apply_notional_limits(target, portfolio.notional_limits, signals, sig_date, equity)
 
     # Optional: turnover limit (reuses the shared helper).
     if portfolio.turnover_limit is not None:
@@ -531,6 +563,73 @@ def _exposure_scale(
     low, high = (float(b) for b in bounds)
     scale = pd.to_numeric(row, errors="coerce").astype("float64").clip(lower=low, upper=high)
     return scale.reindex(instruments).fillna(0.0)
+
+
+def _weighting_values(
+    weighting: SignalWeight,
+    names: list[str],
+    sig_date: Any,
+    signals: Dict[str, pd.DataFrame],
+) -> pd.Series:
+    """The values of ``weighting.signal_name`` on the signal date for the selected names; 0 where there is none.
+
+    Raises:
+        KeyError: the named signal is not among the strategy's signals.
+    """
+    panel = signals.get(weighting.signal_name)
+    if not isinstance(panel, pd.DataFrame):
+        raise KeyError(f"SignalWeight signal_name {weighting.signal_name!r} is not among the strategy's signals")
+    if sig_date not in panel.index:
+        return pd.Series(0.0, index=names, dtype="float64")
+    row = panel.loc[sig_date]
+    if isinstance(row, pd.DataFrame):
+        row = row.iloc[0]
+    return cast(pd.Series, row).reindex(names).fillna(0.0)
+
+
+def _apply_notional_limits(
+    target: pd.Series,
+    limits: NotionalLimits,
+    signals: Dict[str, pd.DataFrame],
+    sig_date: Any,
+    equity: Optional[float],
+) -> pd.Series:
+    """
+    Keep every position between ``limits.min_notional`` and the value of ``limits.max_signal``, in account
+    currency, and give what that takes away to the other names of the same side (see ``NotionalLimits``).
+
+    Raises:
+        KeyError: the named signal is not among the strategy's signals.
+        ValueError: the account's equity is not known here (a caller other than the event-driven engine).
+    """
+    if equity is None or not np.isfinite(equity):
+        raise ValueError("notional_limits need the account's equity: use engine='event_driven'")
+    panel = signals.get(limits.max_signal)
+    if not isinstance(panel, pd.DataFrame):
+        raise KeyError(f"notional_limits.max_signal {limits.max_signal!r} is not among the strategy's signals")
+    if equity <= 0.0 or sig_date not in panel.index:
+        return target * 0.0
+    row = panel.loc[sig_date]
+    if isinstance(row, pd.DataFrame):
+        row = row.iloc[0]
+    room = pd.to_numeric(row, errors="coerce").reindex(target.index).fillna(0.0).clip(lower=0.0).to_numpy("float64")
+    smallest = float(limits.min_notional)
+    money = target.to_numpy("float64") * float(equity)
+    if not limits.redistribute:
+        money = np.clip(money, -room, room)
+        money[np.abs(money) < smallest] = 0.0
+        return pd.Series(money / float(equity), index=target.index)
+
+    side_money = {sign: float(np.abs(money[money * sign > 0.0]).sum()) for sign in (1.0, -1.0)}
+    money = np.where((room >= smallest) & (room > 0.0), money, 0.0)
+    for cut in np.linspace(0.0, smallest, int(limits.steps) + 1):
+        for sign, want in side_money.items():
+            side = money * sign > 0.0
+            if side.any():
+                money = np.where(side, money * want / np.abs(money[side]).sum(), money)
+        money = np.clip(money, -room, room)
+        money = np.where(np.abs(money) < cut, 0.0, money)
+    return pd.Series(money / float(equity), index=target.index)
 
 
 def _optimized_book_weights(

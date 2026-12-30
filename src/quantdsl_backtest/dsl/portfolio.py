@@ -75,9 +75,9 @@ class EqualWeight(Weighting):
 
 @dataclass(slots=True)
 class SignalWeight(Weighting):
-    """Weight instruments proportionally to their signal values."""
+    """Weight the selected instruments proportionally to the values of the signal ``signal_name``."""
 
-    signal_name: str  # Name of the signal (typically the rank or composite)
+    signal_name: str  # Name of the signal; it may be another one than the selector ranks by
 
 
 @dataclass(slots=True)
@@ -134,6 +134,11 @@ class OptimizedWeight(Weighting):
 
 @dataclass(slots=True)
 class SectorNeutral:
+    """
+    NOT ENFORCED: no engine applies this constraint, and a run that asks for it logs a warning.
+    Take the sector out of the score instead: ``CrossSectionDemean(base=..., group="sector_code")``.
+    """
+
     sector_field: str = "sector"
     tolerance: float = 0.02  # +/- tolerance in absolute weights
 
@@ -142,6 +147,35 @@ class SectorNeutral:
 class TurnoverLimit:
     window_bars: int = 1
     max_fraction: float = 0.30  # fraction of *gross* per window
+
+
+@dataclass(slots=True)
+class NotionalLimits:
+    """
+    The largest and the smallest position per name, in account currency.
+
+    ``max_signal`` names the signal that holds, per name and date, the most money a position may take: for
+    example 1% of the usual volume of the auction the order goes to. A name without a value there, or with
+    room for less than ``min_notional``, gets no position.
+
+    What the limits take from a name goes to the other names of the same side, in proportion to their
+    weights, unless every name of it is full (``redistribute=False`` leaves it uninvested). This is done in
+    ``steps + 1`` passes: each fills the side up, cuts what is too large and drops what is under a smallest
+    size that rises in equal steps to ``min_notional``, so that the smallest positions go first and may lift
+    the next ones over it. What the last pass cuts or drops stays uninvested, a small part of the side.
+
+    Applied last, after leverage, exposure signals and per-name caps, on the account's equity when the
+    target is formed. Event-driven engine only.
+    """
+
+    max_signal: str
+    min_notional: float = 0.0
+    redistribute: bool = True
+    steps: int = 10
+
+    def __post_init__(self) -> None:
+        if float(self.min_notional) < 0.0 or int(self.steps) < 1:
+            raise ValueError("NotionalLimits needs min_notional >= 0 and steps >= 1")
 
 
 # --- Books and overall portfolio -------------------------------------------
@@ -204,6 +238,9 @@ class LongShortPortfolio:
     # left as it is, so the ratio of the two sides changes with the signal.
     short_exposure_signal: Optional[str] = None
     short_exposure_bounds: tuple[float, float] = (0.0, 1.0)
+
+    # The largest and smallest position per name in account currency, read from a signal.
+    notional_limits: Optional[NotionalLimits] = None
 
     def __post_init__(self) -> None:
         if self.min_names_per_book is not None and int(self.min_names_per_book) < 1:
@@ -304,7 +341,14 @@ class TargetWeights:
 
     - ``target_gross_leverage`` — if set, each row is rescaled so its abs-sum
       equals this value (``None`` = use the matrix as-is, the default).
+    - ``target_net_exposure`` — with ``target_gross_leverage``: scale the long and
+      the short side each on its own, to ``(gross + net) / 2`` and ``(gross - net) / 2``
+      (``None`` = one factor for the whole row, the default).
+    - ``exposure_signal`` — a signal that multiplies the row, kept within
+      ``exposure_bounds``: the same reading as ``LongShortPortfolio.exposure_signal``.
     - ``max_abs_weight_per_name`` — clip any single weight to ``+/-`` this.
+    - ``notional_limits`` — the largest and smallest position per name in account
+      currency (:class:`NotionalLimits`).
     - ``turnover_limit`` — cap per-rebalance turnover (scales the move toward
       target), reusing the same machinery as ``LongShortPortfolio``.
 
@@ -351,6 +395,10 @@ class TargetWeights:
     target_gross_leverage: Optional[float] = None
     max_abs_weight_per_name: Optional[float] = None
     turnover_limit: Optional[TurnoverLimit] = None
+    target_net_exposure: Optional[float] = None
+    exposure_signal: Optional[str] = None
+    exposure_bounds: tuple[float, float] = (0.0, 1.0)
+    notional_limits: Optional[NotionalLimits] = None
 
     debugging: bool = False
 
@@ -364,3 +412,10 @@ class TargetWeights:
                 f"got weights={'set' if has_matrix else 'None'}, "
                 f"weights_signal={self.weights_signal!r}."
             )
+        if self.target_net_exposure is not None and (
+            self.target_gross_leverage is None or abs(self.target_net_exposure) > self.target_gross_leverage
+        ):
+            raise ValueError("target_net_exposure needs a target_gross_leverage at least as large")
+        low, high = (float(b) for b in self.exposure_bounds)
+        if not 0.0 <= low <= high:
+            raise ValueError("exposure_bounds must be (low, high) with 0 <= low <= high")

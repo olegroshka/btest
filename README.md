@@ -140,7 +140,7 @@ Key features
 - Declarative Strategy DSL: `Data`, `Universe`, `Factors`, `Signals`, `Portfolio`, `Execution`, `Costs`, `Backtest`.
 - Event‑driven daily backtester with mark‑to‑market, carry/financing/fees, and rebalancing.
 - Pluggable data adapters (parquet expected by default for the example).
-- Example strategy: momentum long/short on S&P 500 with sector neutrality and turnover limits.
+- Example strategy: momentum long/short on S&P 500 with a turnover limit.
 
 
 Requirements
@@ -479,7 +479,7 @@ python3 -m quantdsl_backtest.examples.momentum_long_short_sp500
 ```
 
 What it does:
-- Builds the DSL `Strategy` object (momentum long/short, sector‑neutral, top/bottom N selection, equal weights, turnover cap).
+- Builds the DSL `Strategy` object (momentum long/short, top/bottom N selection, equal weights, turnover cap).
 - Runs the event‑driven backtest via `engine.backtest_runner.run_backtest(strategy)`.
 - Prints a concise summary (total return, Sharpe, max drawdown, turnover). You can extend plotting/export from the returned `BacktestResult`.
 

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from typing import Tuple
+import dataclasses
+from typing import Optional, Tuple, cast
 
 import numpy as np
 import pandas as pd
 
 from ..dsl.execution import Execution
-from ..models.slippage import build_slippage_model
+from ..models.slippage import PowerLawSlippage, build_slippage_model
 from ..dsl.costs import Commission, StaticFees, TransactionTax
 from ..models.costs import build_cost_model
 from ..models.volume_limits import build_volume_limit_model
@@ -30,6 +31,8 @@ def rebalance_to_target_weights(
     target_weights: pd.Series,
     tax: "TransactionTax | None" = None,
     share_prices: "pd.Series | None" = None,
+    slippage_k: Optional[pd.Series] = None,
+    slippage_volumes: Optional[pd.Series] = None,
 ) -> Tuple[pd.Series, float, pd.DataFrame]:
     """
     Size and execute a rebalance ENTIRELY at ``prices`` — the prices at the execution instant.
@@ -54,6 +57,10 @@ def rebalance_to_target_weights(
     ``share_prices`` are the prices actually printed at this same instant, given when ``prices`` are
     adjusted and the commission is per share: an order's share count is then its notional over the
     printed price. They never size or fill an order. Where one is missing the fill price stands in.
+
+    ``slippage_k`` and ``slippage_volumes`` are this instant's row of ``PowerLawSlippageModel.k_field`` and
+    ``volume_field``: each instrument's own ``k`` (the model's number where it has none) and the volume its
+    order is measured against, in place of the bar's. They price an order and never size it.
 
     Returns
     -------
@@ -103,6 +110,8 @@ def rebalance_to_target_weights(
     # Models (built once)
     vl_model   = build_volume_limit_model(getattr(execution, "volume_limits", None))
     sl_model   = build_slippage_model(execution.slippage)
+    sl_vol = vol if slippage_volumes is None else slippage_volumes.reindex(instruments).fillna(0.0).to_numpy(dtype=float)
+    sl_k = None if slippage_k is None else slippage_k.reindex(instruments).to_numpy(dtype=float)
     cost_model = build_cost_model(commission)
     # tax may be a single TransactionTax or a list (a mixed-domicile book has different stamp rates per name).
     _taxes = list(tax) if isinstance(tax, (list, tuple)) else ([] if tax is None else [tax])
@@ -143,7 +152,10 @@ def rebalance_to_target_weights(
         q = dnk / price
         side = "BUY" if dnk > 0 else "SELL"
 
-        slippage_bps  = sl_model.slippage_bps_from_order(qty=q, volume=float(vol[k]))
+        order_model = sl_model
+        if sl_k is not None and np.isfinite(sl_k[k]):
+            order_model = dataclasses.replace(cast(PowerLawSlippage, sl_model), k=float(sl_k[k]))
+        slippage_bps  = order_model.slippage_bps_from_order(qty=q, volume=float(sl_vol[k]))
         slippage_frac = slippage_bps / 1e4
         exec_price = price * (1.0 + slippage_frac) if side == "BUY" else price * (1.0 - slippage_frac)
 

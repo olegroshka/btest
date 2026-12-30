@@ -118,7 +118,7 @@ Strategy (DSL dataclasses)
 All strategy specification is in `dsl/`. These are pure dataclasses — no execution logic. Key composable pieces:
 - **Factors**: `ReturnFactor`, `VolatilityFactor`, `FiboRetraceFactor`, `WinsorizedFactor`, `RatioFactor`, …
 - **Signals**: `CrossSectionRank`, `Quantile`, `NotNull`, `And`, `LessEqual`, `MaskFromBoolean`, …
-- **Portfolio**: `LongShortPortfolio` → composed of `Book` objects with `TopN`/`BottomN`, `EqualWeight`, `SectorNeutral`, `TurnoverLimit`
+- **Portfolio**: `LongShortPortfolio` → composed of `Book` objects with `TopN`/`BottomN`, `EqualWeight`, `TurnoverLimit`, `NotionalLimits`; or `TargetWeights` (weights from a signal)
 - **Execution**: `OrderPolicy`, `PowerLawSlippageModel`, `VolumeParticipation`, `LimitOrderBookModel`
 - **Costs**: `Commission` (per-share or bps), `BorrowCost`, `FinancingCost`, `StaticFees`
 - **Risk**: `BacktestConfig(margin=MarginConfig(...), risk=RiskChecks(...), drawdown_policy=DrawdownPolicy(...))`

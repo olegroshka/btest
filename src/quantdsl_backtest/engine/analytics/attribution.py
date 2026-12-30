@@ -9,9 +9,17 @@ def asset_returns(close: pd.DataFrame) -> pd.DataFrame:
     rets = close.pct_change(fill_method=None)
     return rets.replace([np.inf, -np.inf], np.nan)
 
-def contrib_return_panel(weights: pd.DataFrame, close: pd.DataFrame, open_: Optional[pd.DataFrame] = None) -> pd.DataFrame:
+def contrib_return_panel(
+    weights: pd.DataFrame, close: pd.DataFrame, open_: Optional[pd.DataFrame] = None, enter_at_open: bool = False
+) -> pd.DataFrame:
     # return-space contribution: w_{t-1} * r_t, with r_t close to close, or (when an open panel is given,
-    # for a book sold at the next open) the night only: open_t / close_{t-1} - 1
+    # for a book sold at the next open) the night only: open_t / close_{t-1} - 1. With enter_at_open, for a
+    # book bought at the open and sold at the close of the same bar: w_t * (close_t / open_t - 1).
+    if enter_at_open:
+        if open_ is None:
+            raise ValueError("enter_at_open needs an open price panel")
+        day = close / open_.reindex_like(close) - 1.0
+        return weights.fillna(0.0) * day.replace([np.inf, -np.inf], np.nan).fillna(0.0)
     if open_ is None:
         r = asset_returns(close).fillna(0.0)
     else:

@@ -85,7 +85,7 @@ def test_bad_arguments_are_refused():
     with pytest.raises(ValueError, match="open"):
         _run(SignalAnalyticsConfig(signals=["sig"], horizons=[1], forward_return="close_to_open"), w, open_prices=None)
     with pytest.raises(ValueError, match="forward_return"):
-        _run(SignalAnalyticsConfig(signals=["sig"], horizons=[1], forward_return="open_to_close"), w)
+        _run(SignalAnalyticsConfig(signals=["sig"], horizons=[1], forward_return="noon_to_close"), w)
 
 
 def test_only_simulated_bars_are_reported_when_the_signal_has_earlier_history():

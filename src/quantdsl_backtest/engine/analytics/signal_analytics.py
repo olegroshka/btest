@@ -5,10 +5,18 @@ import numpy as np
 import pandas as pd
 
 def compute_forward_returns(
-    close: pd.DataFrame, horizons: list[int], open_: Optional[pd.DataFrame] = None
+    close: pd.DataFrame, horizons: list[int], open_: Optional[pd.DataFrame] = None, enter_at_open: bool = False
 ) -> Dict[int, pd.DataFrame]:
-    # fwd_ret_h[t] = close[t+h]/close[t] - 1, or open[t+h]/close[t] - 1 when an open panel is given
+    # fwd_ret_h[t] = close[t+h]/close[t] - 1, or open[t+h]/close[t] - 1 when an open panel is given,
+    # or close[t+h-1]/open[t] - 1 with enter_at_open (h=1 is the day itself)
     out: Dict[int, pd.DataFrame] = {}
+    if enter_at_open:
+        if open_ is None:
+            raise ValueError("enter_at_open needs an open price panel")
+        entry = open_.reindex_like(close)
+        for h in horizons:
+            out[h] = (close.shift(1 - h) / entry.where(entry != 0.0) - 1.0).astype("float64")
+        return out
     base = close.to_numpy(dtype=float)
     exit_px = close if open_ is None else open_.reindex_like(close)
     for h in horizons:

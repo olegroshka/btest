@@ -24,8 +24,14 @@ from ..dsl.signals import (
     Greater,
     Quantile,
     CrossSectionAggregate,
+    CrossSectionDemean,
     CrossSectionRank,
     Composite,
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    FillNull,
     MaskFromBoolean,
     TimeSeries,
     EWMMean,
@@ -135,8 +141,20 @@ class SignalEngine:
             return self._eval_quantile(node)
         if isinstance(node, CrossSectionAggregate):
             return self._eval_cross_section_aggregate(node)
+        if isinstance(node, CrossSectionDemean):
+            return self._eval_cross_section_demean(node)
         if isinstance(node, CrossSectionRank):
             return self._eval_rank(node)
+        if isinstance(node, Add):
+            return self._eval_add(node)
+        if isinstance(node, Subtract):
+            return self._eval_subtract(node)
+        if isinstance(node, Multiply):
+            return self._eval_multiply(node)
+        if isinstance(node, Divide):
+            return self._eval_divide(node)
+        if isinstance(node, FillNull):
+            return self._eval_fill_null(node)
         if isinstance(node, MaskFromBoolean):
             return self._eval_mask_from_boolean(node)
         if isinstance(node, TimeSeries):
@@ -206,6 +224,25 @@ class SignalEngine:
         left = self._resolve_expr(node.left)
         right = self._resolve_expr(node.right)
         return left > right
+
+    def _numbers(self, expr: Any) -> pd.DataFrame:
+        return self._resolve_expr(expr).astype("float64")
+
+    def _eval_add(self, node: Add) -> pd.DataFrame:
+        return self._numbers(node.left) + self._numbers(node.right)
+
+    def _eval_subtract(self, node: Subtract) -> pd.DataFrame:
+        return self._numbers(node.left) - self._numbers(node.right)
+
+    def _eval_multiply(self, node: Multiply) -> pd.DataFrame:
+        return self._numbers(node.left) * self._numbers(node.right)
+
+    def _eval_divide(self, node: Divide) -> pd.DataFrame:
+        right = self._numbers(node.right)
+        return self._numbers(node.left) / right.where(right != 0.0)
+
+    def _eval_fill_null(self, node: FillNull) -> pd.DataFrame:
+        return self._numbers(node.base).fillna(float(node.value))
 
     def _eval_quantile(self, node: Quantile) -> pd.DataFrame:
         # Support quantile over either a factor or another signal
@@ -546,6 +583,8 @@ class SignalEngine:
             reducer = pd.Series.min
         elif node.op == "max":
             reducer = pd.Series.max
+        elif node.op == "std":
+            reducer = pd.Series.std
         else:
             raise ValueError(f"Unknown cross-sectional aggregate op: {node.op}")
 
@@ -561,6 +600,27 @@ class SignalEngine:
             out.loc[ts] = float(val)
 
         return out
+
+    def _eval_cross_section_demean(self, node: CrossSectionDemean) -> pd.DataFrame:
+        values = self._numbers(node.base).to_numpy()
+        use = np.isfinite(values)
+        if node.mask_name is not None:
+            use &= self._get_signal(node.mask_name).astype(bool).to_numpy()
+        n_rows, n_cols = values.shape
+        cell = np.broadcast_to(np.arange(n_rows)[:, None], values.shape)  # which mean a cell belongs to
+        n_cells = n_rows
+        if node.group is not None:
+            group = self._resolve_expr(node.group).to_numpy()
+            use &= ~pd.isna(group)
+            codes, inverse = np.unique(group[use], return_inverse=True)
+            grouped = np.zeros(values.shape, dtype="int64")
+            grouped[use] = cell[use] * len(codes) + inverse
+            cell, n_cells = grouped, n_rows * max(len(codes), 1)
+        total = np.bincount(cell[use], weights=values[use], minlength=n_cells)
+        count = np.bincount(cell[use], minlength=n_cells)
+        out = np.full((n_rows, n_cols), np.nan)
+        out[use] = values[use] - (total / np.maximum(count, 1))[cell[use]]
+        return pd.DataFrame(out, index=self.index, columns=self.columns)
 
     # ------------------------------------------------------------------ #
     # Helpers: resolve expressions

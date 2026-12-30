@@ -60,10 +60,21 @@ def _refuse_path_dependent_costs(strategy: Strategy) -> None:
             "min_per_order, max_fraction_of_notional, share_price_field_*, min_per_trade, min_monthly_fee "
             "and cash_only need engine='event_driven'."
         )
-    if getattr(getattr(strategy.execution, "order_policy", None), "exit_on", "hold") == "next_open":
-        # Two fills a bar at two prices (sell at the open, buy at the close): one weights-times-returns
+    policy = getattr(strategy.execution, "order_policy", None)
+    exit_on = getattr(policy, "exit_on", "hold")
+    if exit_on != "hold":
+        # Two fills a bar at two prices (one at the open, one at the close): one weights-times-returns
         # product cannot express it.
-        raise NotImplementedError("exit_on='next_open' needs engine='event_driven'.")
+        raise NotImplementedError(f"exit_on={exit_on!r} needs engine='event_driven'.")
+    if getattr(policy, "fill_on", "close") == "open":
+        # This engine fills at the bar's close whatever is asked for: a target formed at a close would be
+        # filled at that same close under the name of the next open.
+        raise NotImplementedError("fill_on='open' needs engine='event_driven'.")
+    if getattr(strategy.portfolio, "notional_limits", None) is not None:
+        raise NotImplementedError("notional_limits need engine='event_driven'.")
+    for slippage in (strategy.execution.slippage, getattr(strategy.execution, "exit_slippage", None)):
+        if getattr(slippage, "k_field", None) or getattr(slippage, "volume_field", None):
+            raise NotImplementedError("PowerLawSlippageModel k_field and volume_field need engine='event_driven'.")
 
 
 def run_backtest_vectorized(strategy: Strategy) -> BacktestResult:

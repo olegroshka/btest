@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import dataclasses
-from typing import ClassVar, Dict, List, Optional, Protocol, Sequence, runtime_checkable
+from typing import ClassVar, Dict, List, Optional, Protocol, Sequence, cast, runtime_checkable
 
 import numpy as np
 import pandas as pd
 
+from ..dsl.execution import Execution, VolumeParticipation
 from ..dsl.strategy import Strategy
 from ..engine.results import BacktestResult
 from ..utils.logging import get_logger
@@ -16,6 +17,7 @@ from .factor_engine import FactorEngine
 from .signal_engine import SignalEngine
 from .portfolio_engine import PRICES_PANEL_KEY, compute_target_weights_for_date
 from .execution_engine import rebalance_to_target_weights
+from .timing_guard import fills_at_own_open, refuse_lookahead_at_open
 from .accounting import (
     mark_to_market,
     apply_carry_costs,
@@ -752,6 +754,12 @@ def run_backtest(strategy: Strategy) -> BacktestResult:
       - "vectorized"   : vectorbt-backed engine in `vectorized_engine.py`
     """
     engine_name = getattr(strategy.backtest, "engine", "event_driven")
+    if getattr(strategy.portfolio, "sector_neutral", None) is not None:
+        log.warning(
+            "%s asks for SectorNeutral, which no engine enforces: the book is NOT sector neutral. Use "
+            "CrossSectionDemean(base, group=...) on the score instead.",
+            strategy.name,
+        )
 
     if engine_name == "event_driven":
         return _run_backtest_event_driven(strategy)
@@ -779,6 +787,7 @@ def _run_backtest_event_driven(strategy: Strategy) -> BacktestResult:
       - custom slippage / volume / latency models
       - easier debugging
     """
+    refuse_lookahead_at_open(strategy)
 
     # ------------------------------------------------------------------ #
     # 1. Load data
@@ -806,26 +815,37 @@ def _run_backtest_event_driven(strategy: Strategy) -> BacktestResult:
     # Bars per year for every annualisation (252 exchange-daily default; 365 for 24/7 crypto daily).
     ppy = float(getattr(strategy.backtest, "periods_per_year", 252.0) or 252.0)
 
-    # Load open prices if T+1 open fills are requested
+    # Load open prices if fills at the open are requested: of the target formed on the bar before, or (with
+    # rebalance_at="market_open") of the bar's own target.
+    _own_open = fills_at_own_open(strategy)
     _fill_on = getattr(getattr(strategy.execution, "order_policy", None), "fill_on", "close")
     open_prices: Optional[pd.DataFrame] = None
     if _fill_on == "open":
         open_prices = load_open_prices(md, instruments).reindex(prices.index)
 
     # Overnight-only books (OrderPolicy.exit_on="next_open"): what a bar buys at its close is sold at the
-    # next bar's open. The exit is forced, so the rebalance gates (band, minimum sizes) do not apply to it.
-    _exit_next_open = getattr(getattr(strategy.execution, "order_policy", None), "exit_on", "hold") == "next_open"
-    _exit_execution = None
-    if _exit_next_open:
+    # next bar's open. Day books (exit_on="close"): what a bar buys at its open is sold at its close.
+    _exit_on = getattr(getattr(strategy.execution, "order_policy", None), "exit_on", "hold")
+    _exit_next_open, _exit_close = _exit_on == "next_open", _exit_on == "close"
+    if _exit_next_open or _exit_close or _own_open:
         open_prices = load_open_prices(md, instruments).reindex(prices.index)
         if not bool(open_prices.notna().to_numpy().any()):
-            raise ValueError("exit_on='next_open' needs an 'open' price field in the data.")
-        _exit_execution = dataclasses.replace(
-            strategy.execution,
-            order_policy=dataclasses.replace(
-                strategy.execution.order_policy, no_trade_band=0.0, min_trade_notional=0.0, min_trade_units=None
-            ),
-        )
+            asked = "rebalance_at='market_open'" if _exit_on == "hold" else f"exit_on={_exit_on!r}"
+            raise ValueError(f"{asked} needs an 'open' price field in the data.")
+    flat = pd.Series(0.0, index=instruments)
+
+    # Slippage read from data columns (PowerLawSlippageModel.k_field, volume_field), loaded once each.
+    _field_panels: Dict[str, pd.DataFrame] = {}
+
+    def _field_row(field: Optional[str], dt: pd.Timestamp) -> Optional[pd.Series]:
+        if not field:
+            return None
+        if field not in _field_panels:
+            _panel = load_field_panel(md, instruments, field).reindex(prices.index)
+            if not bool(_panel.notna().to_numpy().any()):
+                raise ValueError(f"PowerLawSlippageModel names the data field {field!r}: no such field in the data.")
+            _field_panels[field] = _panel
+        return cast(pd.Series, _field_panels[field].loc[dt])
 
     # Per-share commission on an adjusted panel: the printed prices that turn an order into a share count.
     _share_px: dict = {}
@@ -840,6 +860,26 @@ def _run_backtest_event_driven(strategy: Strategy) -> BacktestResult:
     def _share_prices_at(when: str, dt: pd.Timestamp) -> Optional[pd.Series]:
         panel = _share_px.get(when)
         return None if panel is None else panel.loc[dt]
+
+    def _trade(
+        dt: pd.Timestamp, when: str, execution: Execution, px: pd.Series, positions: pd.Series, target: pd.Series
+    ) -> tuple[pd.Series, float, pd.DataFrame]:
+        """Take ``positions`` to ``target`` at the prices of one instant: the open or the close of bar ``dt``."""
+        return rebalance_to_target_weights(
+            date=dt,
+            execution=execution,
+            commission=strategy.costs.commission,
+            fees=strategy.costs.fees,
+            tax=getattr(strategy.costs, "tax", None),
+            cash=st.cash,
+            prices=px,
+            volumes=cast(pd.Series, volumes.loc[dt]),
+            prev_positions=positions,
+            target_weights=target,
+            share_prices=_share_prices_at(when, dt),
+            slippage_k=_field_row(getattr(execution.slippage, "k_field", None), dt),
+            slippage_volumes=_field_row(getattr(execution.slippage, "volume_field", None), dt),
+        )
 
     # ------------------------------------------------------------------ #
     # 2. Compute factors & signals
@@ -888,7 +928,6 @@ def _run_backtest_event_driven(strategy: Strategy) -> BacktestResult:
     _month_commission = 0.0
     for i, dt in enumerate(dates):
         price_t = prices.loc[dt]
-        volume_t = volumes.loc[dt]
 
         # Use effective prices for valuation/P&L: if current price is missing (holiday),
         # carry forward the previous price to avoid artificial PnL spikes.
@@ -973,18 +1012,8 @@ def _run_backtest_event_driven(strategy: Strategy) -> BacktestResult:
         if _exit_next_open and i > 0 and float(np.abs(st.prev_positions.to_numpy(dtype=float)).sum()) > 0.0:
             open_aligned = open_prices.loc[dt].reindex(st.prev_positions.index)
             open_aligned = open_aligned.where(~open_aligned.isna(), st.prev_prices)  # no open print: last price
-            flat_positions, cash_delta_open, trades_open = rebalance_to_target_weights(
-                date=dt,
-                execution=_exit_execution,
-                commission=strategy.costs.commission,
-                fees=strategy.costs.fees,
-                tax=getattr(strategy.costs, "tax", None),
-                cash=st.cash,
-                prices=open_aligned,
-                volumes=volume_t,
-                prev_positions=st.prev_positions,
-                target_weights=pd.Series(0.0, index=instruments),
-                share_prices=_share_prices_at("open", dt),
+            flat_positions, cash_delta_open, trades_open = _trade(
+                dt, "open", _forced_exit(strategy.execution), open_aligned, st.prev_positions, flat
             )
             st.cash += cash_delta_open
             st.prev_positions = flat_positions
@@ -995,8 +1024,15 @@ def _run_backtest_event_driven(strategy: Strategy) -> BacktestResult:
                 if _min_monthly_fee > 0.0:
                     _month_commission += float(trades_open["commission"].sum())
 
-        # Equity before trades at today's prices
-        equity_before = st.cash + (st.prev_positions * price_t_eff).sum()
+        # The open this bar's orders may fill at. No open print: the last price; a day book does not enter there.
+        open_px = pd.Series(dtype="float64")
+        if _fill_on == "open" and open_prices is not None:
+            open_px = open_prices.loc[dt].reindex(st.prev_positions.index)
+            if not _exit_close:
+                open_px = open_px.where(~open_px.isna(), st.prev_prices)
+
+        # Equity before trades at today's prices; at the open when the bar's target is decided and filled there
+        equity_before = st.cash + (st.prev_positions * (open_px if _own_open else price_t_eff)).sum()
 
         # Decide if we rebalance today
         do_rebalance = _is_rebalance_date(i, dates, strategy.portfolio)
@@ -1072,20 +1108,22 @@ def _run_backtest_event_driven(strategy: Strategy) -> BacktestResult:
             # "none" or not set: keep scale 1.0
             pass
 
+        cur_positions = st.prev_positions
+        cash_delta = 0.0
         if do_rebalance:
             target_weights = compute_target_weights_for_date(
                 date=dt,
                 portfolio=strategy.portfolio,
                 signals=signal_panels,
-                # An overnight-only book was sold at this bar's open: it holds nothing when the target is formed.
-                prev_weights=(
-                    weights_df.iloc[i - 1] if (i > 0 and not _exit_next_open) else pd.Series(0.0, index=instruments)
-                ),
+                # An overnight-only or a day book holds nothing when the target is formed.
+                prev_weights=weights_df.iloc[i - 1] if (i > 0 and _exit_on == "hold") else flat,
                 collector=st.sel_collector,
+                equity=float(equity_before),
             )
 
-            # Apply drawdown policy scaling / halting
-            if st.trading_halted:
+            # Apply drawdown policy scaling / halting. A day book has nothing left to flatten at the end of the
+            # bar, so its days off after a max_daily_loss are days without an entry.
+            if st.trading_halted or (_exit_close and st.cooldown_days > 0):
                 target_weights = pd.Series(0.0, index=target_weights.index)
             elif scale < 1.0:
                 target_weights = target_weights * scale
@@ -1132,89 +1170,62 @@ def _run_backtest_event_driven(strategy: Strategy) -> BacktestResult:
                 ss_start, ss_full = 0.1, 0.35
             suppress_empty_liq = (ss_start <= 0.0 and ss_full <= 1e-6 and not st.soft_scale_latched)
 
-            if not st.trading_halted and (hold_when_no_targets or suppress_empty_liq) and empty_targets:
-                # Carry forward existing positions (no trades)
-                new_positions = st.prev_positions
-                cash_delta = 0.0
-                trades_today = pd.DataFrame()
-            else:
-                # Resolve execution price: T+1 open fill or same-bar close (default)
-                if _fill_on == "open" and open_prices is not None:
-                    open_t = open_prices.loc[dt]
-                    # Use today's open to fill *yesterday's* pending target weights,
-                    # then queue today's computed target weights for T+1.
-                    exec_weights = st.pending_target_weights
-                    st.pending_target_weights = target_weights
-                    if exec_weights is None:
-                        # No pending orders yet (day 0 of open-fill mode) — stay flat
-                        new_positions = st.prev_positions
-                        cash_delta = 0.0
-                        trades_today = pd.DataFrame()
-                    elif _roc and _held_target is not None and _same_alloc(exec_weights, _held_target):
-                        # Event-driven hold: the queued target equals the allocation we already
-                        # hold, so the desired exposure is unchanged. Keep the exact share count
-                        # (no cost-funding/drift micro-trades) until a real regime flip arrives.
-                        new_positions = st.prev_positions
-                        cash_delta = 0.0
-                        trades_today = pd.DataFrame()
-                    else:
-                        # NO-LOOKAHEAD: hand the rebalance the OPEN as the single execution-time price
-                        # vector. It derives equity from it (cash + prev·open) and fills at it — today's
-                        # close is never passed in, so it cannot leak into the sizing.
-                        open_aligned = open_t.reindex(st.prev_positions.index)
-                        open_aligned = open_aligned.where(~open_aligned.isna(), st.prev_prices)
-                        new_positions, cash_delta, trades_today = rebalance_to_target_weights(
-                            date=dt,
-                            execution=strategy.execution,
-                            commission=strategy.costs.commission,
-                            fees=strategy.costs.fees,
-                            tax=getattr(strategy.costs, "tax", None),
-                            cash=st.cash,
-                            prices=open_aligned,
-                            volumes=volume_t,
-                            prev_positions=st.prev_positions,
-                            target_weights=exec_weights,
-                            share_prices=_share_prices_at("open", dt),
-                        )
-                        _held_target = exec_weights.copy()
-                elif _roc and _held_target is not None and _same_alloc(target_weights, _held_target):
-                    # Event-driven hold (close-fill): allocation unchanged — hold exact shares.
-                    new_positions = st.prev_positions
-                    cash_delta = 0.0
-                    trades_today = pd.DataFrame()
-                else:
-                    # NO-LOOKAHEAD: close fill -> the single price vector IS the close. Equity is derived
-                    # from it inside the rebalance; mark and fill are the same prices, same instant.
-                    new_positions, cash_delta, trades_today = rebalance_to_target_weights(
-                        date=dt,
-                        execution=strategy.execution,
-                        commission=strategy.costs.commission,
-                        fees=strategy.costs.fees,
-                        tax=getattr(strategy.costs, "tax", None),
-                        cash=st.cash,
-                        prices=price_t_eff,
-                        volumes=volume_t,
-                        prev_positions=st.prev_positions,
-                        target_weights=target_weights,
-                        share_prices=_share_prices_at("close", dt),
-                    )
-                    _held_target = target_weights.copy()
-
-            st.cash += cash_delta
-            if _min_monthly_fee > 0.0 and not trades_today.empty:
-                _month_commission += float(trades_today["commission"].sum())
-            cur_positions = new_positions
+            # None: carry forward the existing positions (no trades)
+            keep = not st.trading_halted and (hold_when_no_targets or suppress_empty_liq) and empty_targets
+            due = None if keep else target_weights
+            if _fill_on == "open" and not _own_open:
+                # Today's open fills *yesterday's* pending target (None on day 0: stay flat), whatever today's
+                # target turns out to be; today's is queued for T+1.
+                due, st.pending_target_weights = st.pending_target_weights, due
         else:
-            cur_positions = st.prev_positions
+            # Yesterday's target is due at this open, whether or not the clock rebalances again today.
+            due, st.pending_target_weights = st.pending_target_weights, None
 
-        # If trading is halted (hard_kill or latched soft_scale), enforce flat positions
-        if st.trading_halted:
-            cur_positions = pd.Series(0.0, index=instruments)
+        # A day book enters nothing while trading is halted: its queued target is dropped.
+        if due is not None and _exit_close and (st.trading_halted or st.cooldown_days > 0):
+            due = flat
+        # Event-driven hold (rebalance_on_change): when the target due equals the allocation already held, keep
+        # the exact share count (no cost-funding/drift micro-trades) until a real regime flip arrives.
+        if due is not None and not (_roc and _held_target is not None and _same_alloc(due, _held_target)):
+            # NO-LOOKAHEAD: the rebalance gets one price vector, that of the fill (the open, or the close). It
+            # derives equity from it and fills at it, so at the open today's close cannot leak into the sizing.
+            when, px = ("open", open_px) if _fill_on == "open" else ("close", price_t_eff)
+            cur_positions, cash_delta, trades_today = _trade(dt, when, strategy.execution, px, st.prev_positions, due)
+            _held_target = due.copy()
+        st.cash += cash_delta
+
+        # What the bar is reported to hold: the positions at its close, or, for a day book, those after its open.
+        held, held_px, held_equity = cur_positions, price_t_eff, None
+
+        # Day books: sell at today's CLOSE what was bought at today's open, all of it.
+        trades_exit = pd.DataFrame()
+        if _exit_close and float(np.abs(cur_positions.to_numpy(dtype=float)).sum()) > 0.0:
+            held_px = open_px
+            held_equity = float(st.cash + (held * open_px).sum())
+            close_px = price_t.reindex(cur_positions.index)
+            close_px = close_px.where(~close_px.isna(), open_px)  # no closing print: out at the price it was bought at
+            cur_positions, cash_delta, trades_exit = _trade(
+                dt, "close", _forced_exit(strategy.execution), close_px, cur_positions, flat
+            )
+            st.cash += cash_delta
+            _held_target = None  # flat again: the next target is always a fresh entry
+
+        # If trading is halted (hard_kill or latched soft_scale), enforce flat positions: whatever the rebalance
+        # did not sell (no rebalance today, a target still queued, a volume cap) is sold at the close.
+        if st.trading_halted and not _exit_close:
+            if float(np.abs(cur_positions.to_numpy(dtype=float)).sum()) > 0.0:
+                _, cash_delta, trades_exit = _trade(
+                    dt, "close", _forced_exit(strategy.execution), price_t_eff, cur_positions, flat
+                )
+                st.cash += cash_delta
+            cur_positions = held = flat
+        if _min_monthly_fee > 0.0:
+            _month_commission += sum(float(t["commission"].sum()) for t in (trades_today, trades_exit) if not t.empty)
 
         # Final equity at end of day t
         equity = st.cash + (cur_positions * price_t_eff).sum()
 
-        if i == 0:
+        if i == 0 and not _exit_close:  # a day book earns on its first bar already
             ret = 0.0
         else:
             ret = (equity / st.prev_equity) - 1.0 if st.prev_equity != 0 else 0.0
@@ -1238,16 +1249,19 @@ def _run_backtest_event_driven(strategy: Strategy) -> BacktestResult:
         if st.cooldown_days > 0:
             st.cooldown_days -= 1
             # Override: ensure we end the day flat & no new positions next loop
-            cur_positions = pd.Series(0.0, index=instruments)
+            cur_positions = flat
             st.cash = equity
+            if not _exit_close:  # a day book did hold what it held during the bar
+                held = flat
 
         # Exposures
-        exps = compute_exposures(cur_positions, price_t_eff)
+        held_equity = equity if held_equity is None else held_equity
+        exps = compute_exposures(held, held_px)
         gross = exps["gross_exposure"]
         net = exps["net_exposure"]
         long_exp = exps["long_exposure"]
         short_exp = exps["short_exposure"]
-        lev = gross / equity if equity > 0 else 0.0
+        lev = gross / held_equity if held_equity > 0 else 0.0
 
         # Store
         equity_series.iloc[i] = equity
@@ -1259,9 +1273,9 @@ def _run_backtest_event_driven(strategy: Strategy) -> BacktestResult:
         short_series.iloc[i] = short_exp
         lev_series.iloc[i] = lev
 
-        positions_df.iloc[i] = cur_positions
-        if equity != 0:
-            weights_df.iloc[i] = (cur_positions * price_t_eff) / equity
+        positions_df.iloc[i] = held
+        if held_equity != 0:
+            weights_df.iloc[i] = (held * held_px) / held_equity
         else:
             weights_df.iloc[i] = 0.0
 
@@ -1300,9 +1314,13 @@ def _run_backtest_event_driven(strategy: Strategy) -> BacktestResult:
                 st.soft_scale_latched = True
 
         if not trades_today.empty:
-            if _exit_next_open:
-                trades_today["fill_at"] = "close"
+            if _exit_on != "hold":
+                trades_today["fill_at"] = _fill_on
             st.all_trades.append(trades_today)
+        if not trades_exit.empty:
+            if _exit_on != "hold":
+                trades_exit["fill_at"] = "close"
+            st.all_trades.append(trades_exit)
 
         st.prev_prices = price_t_eff
         st.prev_positions = cur_positions
@@ -1372,7 +1390,9 @@ def _run_backtest_event_driven(strategy: Strategy) -> BacktestResult:
     # ------------------------------------------------------------------ #
     # 6. Metrics & BacktestResult
     # ------------------------------------------------------------------ #
-    metrics = compute_basic_metrics(return_series, equity_series, weights_df, periods_per_year=ppy)
+    metrics = compute_basic_metrics(
+        return_series, equity_series, weights_df, periods_per_year=ppy, closed_every_bar=_exit_close
+    )
     if funding is not None:
         metrics["funding_paid"] = float(funding_paid_total)   # cash, + = net paid, − = net received
 
@@ -1438,7 +1458,7 @@ def _run_backtest_event_driven(strategy: Strategy) -> BacktestResult:
                 pass
 
             _open_for_analytics = None
-            if getattr(cfg, "forward_return", "close_to_close") == "close_to_open":
+            if getattr(cfg, "forward_return", "close_to_close") != "close_to_close":
                 _open_for_analytics = (
                     open_prices if open_prices is not None else load_open_prices(md, instruments).reindex(prices.index)
                 )
@@ -1496,6 +1516,19 @@ def _resolve_reporting_output_dir(strategy: Strategy) -> Path | None:
         return Path(out_cfg) if out_cfg else (Path("outputs") / (strategy.name or "run"))
     except Exception:
         return Path("outputs") / (strategy.name or "run")
+
+
+def _forced_exit(execution: Execution) -> Execution:
+    """The execution of an order that closes a position whatever happens: no rebalance gate and no volume cap
+    may leave a part of it, and it pays ``exit_slippage`` where one is set."""
+    return dataclasses.replace(
+        execution,
+        order_policy=dataclasses.replace(
+            execution.order_policy, no_trade_band=0.0, min_trade_notional=0.0, min_trade_units=None
+        ),
+        volume_limits=VolumeParticipation(max_participation=1.0),
+        slippage=execution.exit_slippage or execution.slippage,
+    )
 
 
 def _same_alloc(a, b, atol: float = 1e-9) -> bool:
@@ -1649,20 +1682,23 @@ def compute_signal_analytics_and_attribution(
             mask_df = signal_panels[cfg.within_mask].notna()
         mask_df = mask_df.reindex(index=prices.index, fill_value=False)
 
-    # Forward returns from prices: close to close, or close to a later open (cfg.forward_return)
+    # Forward returns from prices: close to close, close to a later open, or open to a close (cfg.forward_return)
     _mode = getattr(cfg, "forward_return", "close_to_close")
-    if _mode not in ("close_to_close", "close_to_open"):
-        raise ValueError(f"forward_return must be 'close_to_close' or 'close_to_open', got {_mode!r}")
-    overnight = _mode == "close_to_open"
-    if overnight and open_prices is None:
-        raise ValueError("forward_return='close_to_open' needs an open price panel")
-    fwd = compute_forward_returns(prices, cfg.horizons, open_=open_prices if overnight else None)
+    if _mode not in ("close_to_close", "close_to_open", "open_to_close"):
+        raise ValueError(
+            f"forward_return must be 'close_to_close', 'close_to_open' or 'open_to_close', got {_mode!r}"
+        )
+    overnight, daytime = _mode == "close_to_open", _mode == "open_to_close"
+    if (overnight or daytime) and open_prices is None:
+        raise ValueError(f"forward_return={_mode!r} needs an open price panel")
+    _open = open_prices if (overnight or daytime) else None
+    fwd = compute_forward_returns(prices, cfg.horizons, open_=_open, enter_at_open=daytime)
 
     reports: Dict[str, SignalTearsheetData] = {}
     attribs: Dict[str, PortfolioSignalAttribution] = {}
 
     # Contributions (return-space) based on realized weights and asset returns
-    contrib_panel = contrib_return_panel(realized_weights, prices, open_=open_prices if overnight else None)
+    contrib_panel = contrib_return_panel(realized_weights, prices, open_=_open, enter_at_open=daytime)
 
     for sname in cfg.signals:
         if sname not in signal_panels:

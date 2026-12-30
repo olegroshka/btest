@@ -210,6 +210,7 @@ def compute_basic_metrics(
     equity: pd.Series,
     weights: pd.DataFrame | None,
     periods_per_year: float = 252.0,
+    closed_every_bar: bool = False,
 ) -> Dict[str, float]:
     """
     Compute basic performance metrics using robust, comparable logic:
@@ -217,7 +218,8 @@ def compute_basic_metrics(
       - sharpe (annualized by `periods_per_year`: 252 exchange days, 365 for 24/7 crypto daily)
       - sortino (annualized)
       - max_drawdown
-      - turnover_annual (if weights provided)
+      - turnover_annual (if weights provided); with ``closed_every_bar`` the weights are bought and sold
+        within the bar, so a bar's turnover is its gross weight and not the change from the bar before
     Plus, when `perf` (quant_models/perf) is installed, the robustness layer every consumer (critic, sfera
     Review/monitor) reads off the same JSON:
       - turnover_daily, cagr
@@ -273,6 +275,8 @@ def compute_basic_metrics(
             total_ret = float(equity.iloc[-1] / equity.iloc[0] - 1.0)
         else:
             total_ret = 0.0
+        if closed_every_bar:  # the first bar has earned already, and equity holds only what came after it
+            total_ret = float(np.nanprod(1.0 + rets_raw.to_numpy(dtype="float64"))) - 1.0
     except Exception:
         total_ret = 0.0
 
@@ -307,7 +311,7 @@ def compute_basic_metrics(
     turnover_daily = 0.0
     try:
         if weights is not None and len(weights) > 1:
-            diff = weights.diff().abs().sum(axis=1) * 0.5
+            diff = weights.abs().sum(axis=1) if closed_every_bar else weights.diff().abs().sum(axis=1) * 0.5
             turnover_daily = float(diff.mean())
     except Exception:
         turnover_daily = 0.0

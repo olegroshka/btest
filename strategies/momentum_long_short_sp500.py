@@ -30,7 +30,6 @@ from quantdsl_backtest.dsl.portfolio import (
     TopN,
     BottomN,
     EqualWeight,
-    SectorNeutral,
     TurnoverLimit,
 )
 from quantdsl_backtest.dsl.execution import (
@@ -203,11 +202,7 @@ def build_strategy() -> Strategy:
         short_book=short_book,
         target_gross_leverage=2.0,       # 200% gross
         target_net_exposure=0.0,         # approximately market neutral
-        max_abs_weight_per_name=0.03,    # 3% NAV per leg
-        sector_neutral=SectorNeutral(
-            sector_field="gics_sector",
-            tolerance=0.02,              # +/- 2% sector dev
-        ),
+        max_abs_weight_per_name=0.03,    # 3% NAV per leg; sectors are left as they fall
         turnover_limit=TurnoverLimit(
             window_bars=1,
             max_fraction=0.30,           # <= 30% of gross per day

@@ -29,6 +29,7 @@ class SignalAnalyticsConfig:
     # What a horizon of h bars measures:
     #   "close_to_close": close[t+h] / close[t] - 1 (a position held from one close to a later one)
     #   "close_to_open":  open[t+h]  / close[t] - 1 (h=1 is the night; for books sold at the next open)
+    #   "open_to_close":  close[t+h-1] / open[t] - 1 (h=1 is the day; for books bought at the open and sold at the close)
     forward_return: str = "close_to_close"
 
     # limit storage
